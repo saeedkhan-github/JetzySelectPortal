@@ -1,9 +1,11 @@
-import { test as base, expect, type Page } from '@playwright/test';
+import { test as base, expect, type Browser, type Page } from '@playwright/test';
 import card from './test-card.json';
+import { createInbox, type Inbox } from './mail-inbox';
 
 // Stripe test card (test mode only) plus per-run random expiry and cardholder name.
 type TestCard = { number: string; cvc: string; expiry: string; name: string };
-type NewUser = { email: string; password: string };
+// A brand-new user with a readable inbox for the emailed codes. `password` is only usable after setPassword().
+type NewUser = { email: string; password: string; inbox: Inbox };
 
 const FIRST_NAMES = ['Alex', 'Sam', 'Jordan', 'Taylor', 'Morgan', 'Riley'];
 const LAST_NAMES = ['Smith', 'Lee', 'Garcia', 'Khan', 'Brown', 'Nguyen'];
@@ -21,7 +23,9 @@ export const test = base.extend<{ testCard: TestCard; newUser: NewUser }>({
   },
   newUser: async ({}, use) => {
     const id = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
-    await use({ email: `qa.e2e+${id}@example.com`, password: `Qa!${id}Aa` });
+    const inbox = await createInbox(`qae2e${id}`);
+    await use({ email: inbox.address, password: `Qa!${id}Aa`, inbox });
+    await inbox.delete();
   },
 });
 
@@ -33,19 +37,64 @@ export function planCard(page: Page, title: string) {
     .last();
 }
 
+// Fills the auth form's fields, refilling until they stick: the form can reset while the auth page is still loading.
+async function fillAuthFields(page: Page, fields: [label: string, value: string][]) {
+  await page.waitForLoadState('networkidle');
+  await expect(async () => {
+    for (const [label, value] of fields) await page.getByRole('textbox', { name: label, exact: true }).fill(value);
+    for (const [label, value] of fields) {
+      await expect(page.getByRole('textbox', { name: label, exact: true })).toHaveValue(value, { timeout: 1_000 });
+    }
+  }).toPass({ timeout: 15_000 });
+}
+
+// New users only: create the account with the emailed sign-in code. The password form can't do this:
+// it answers "No account found with this email address" for an email that isn't registered yet.
 export async function signUp(page: Page, newUser: NewUser) {
   await expect(page).toHaveURL(/\/auth/);
-  // The form can reset while the auth page is still loading, so refill until the values stick.
+  await fillAuthFields(page, [['Enter your email address', newUser.email]]);
+  await page.getByRole('button', { name: 'Send code' }).click();
+
+  const codeInput = page.getByRole('textbox', { name: '123456' });
+  await expect(codeInput).toBeVisible({ timeout: 30_000 });
+  await codeInput.fill(await newUser.inbox.waitForCode(/sign-in code/i));
+  await page.getByRole('button', { name: 'Verify & continue' }).click();
+}
+
+// An account created with the code has no password. Give it user.password through Forgot Password, whose code
+// arrives in the user's inbox. Runs in its own browser context, so the caller's session is untouched.
+export async function setPassword(browser: Browser, user: NewUser) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto('/auth');
+  await page.getByRole('button', { name: 'Prefer to sign in with a password?' }).click();
+  await page.getByText('Forgot Password?', { exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Forgot Password' })).toBeVisible();
+  await fillAuthFields(page, [['Enter your email address', user.email]]);
+  await page.getByRole('button', { name: 'Send Code', exact: true }).click();
+
+  const codeInput = page.getByRole('textbox', { name: '6-digit code' });
+  await expect(codeInput).toBeVisible({ timeout: 30_000 });
+  await codeInput.fill(await user.inbox.waitForCode(/Forget Password Verification/i));
+  await page.getByRole('button', { name: 'Verify Code' }).click();
+
+  await expect(page.getByRole('heading', { name: 'Set a new password' })).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('textbox', { name: 'New password', exact: true }).fill(user.password);
+  await page.getByRole('textbox', { name: 'Confirm new password', exact: true }).fill(user.password);
+  await page.getByRole('button', { name: 'Update Password' }).click();
+  // A successful reset signs the user in and lands on the plans page.
+  await expect(page).toHaveURL(/\/app(\?.*)?$/, { timeout: 30_000 });
+  await context.close();
+}
+
+// Created users (with a password, see setPassword) log in with the password form, which sits behind
+// "Prefer to sign in with a password?" now that the auth page opens on the email-code form.
+export async function signIn(page: Page, user: NewUser) {
+  await expect(page).toHaveURL(/\/auth/);
   await page.waitForLoadState('networkidle');
-  const email = page.getByRole('textbox', { name: 'Enter your email address' });
-  const password = page.getByRole('textbox', { name: 'Enter Password' });
-  await expect(async () => {
-    await email.fill(newUser.email);
-    await password.fill(newUser.password);
-    await expect(email).toHaveValue(newUser.email, { timeout: 1_000 });
-    await expect(password).toHaveValue(newUser.password, { timeout: 1_000 });
-  }).toPass({ timeout: 15_000 });
-  await page.getByRole('button', { name: 'Sign Up', exact: true }).click();
+  await page.getByRole('button', { name: 'Prefer to sign in with a password?' }).click();
+  await fillAuthFields(page, [['Registered Email', user.email], ['Enter Password', user.password]]);
+  await page.getByRole('button', { name: 'Sign In', exact: true }).click();
 }
 
 // Pays on Stripe checkout, then returns to the plans page.
